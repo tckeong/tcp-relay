@@ -8,34 +8,52 @@ void RelayLoop::start()
     std::print("Start listening...\n");
     start_listening();
 
-    while (true) {
-        sockaddr_in client_addr{};
-        socklen_t   client_addr_len = sizeof(client_addr);
+    poller.add(listen_fd, EPOLLIN);
 
-        int client_fd =
-            accept(listen_fd, reinterpret_cast<sockaddr *>(&client_addr), &client_addr_len);
-        if (client_fd == -1) {
-            if (errno == EINTR || errno == ECONNABORTED) {
-                continue;
+    while (true) {
+        for (const auto &event : poller.wait()) {
+            if (event.data.fd == listen_fd) {
+                handle_new_connection();
             } else {
-                throw std::runtime_error("Failed to accept connection");
+                int fd = event.data.fd;
+
+                if (!fd_to_sessions_index_map.contains(fd)) {
+                    std::cerr << "Unknown file descriptor: " << fd << std::endl;
+                    continue;
+                }
+
+                u64 session_index = fd_to_sessions_index_map[fd];
+
+                if (!sessions.contains(session_index)) {
+                    std::cerr << "Unknown session index: " << session_index << std::endl;
+                    continue;
+                }
+
+                Session &session = sessions.at(session_index);
+
+                switch (session.on_readable(fd)) {
+                    case Session::Status::Open:
+                        break;
+
+                    case Session::Status::SourceEof:
+                        poller.modify(fd, 0);
+                        break;
+
+                    case Session::Status::Finished:
+                        const int client_fd  = session.get_client_fd();
+                        const int backend_fd = session.get_backend_fd();
+
+                        poller.remove(client_fd);
+                        poller.remove(backend_fd);
+                        backend_pool.disconnect_from_backend(backend_fd);
+
+                        fd_to_sessions_index_map.erase(client_fd);
+                        fd_to_sessions_index_map.erase(backend_fd);
+                        sessions.erase(session_index);
+                        break;
+                }
             }
         }
-
-        int backend_fd = backend_pool.get_next_backend_fd();
-
-        if (backend_fd == -1) {
-            std::cerr << "Failed to connect to backend server. Closing client connection."
-                      << std::endl;
-            close(client_fd);
-            continue;
-        }
-
-        backend_pool.connect_to_backend(backend_fd);
-        sessions.try_emplace(client_fd, client_fd, backend_fd);
-        sessions.at(client_fd).run();
-        backend_pool.disconnect_from_backend(backend_fd);
-        sessions.erase(client_fd);
     }
 }
 
@@ -62,4 +80,36 @@ void RelayLoop::start_listening()
     if (listen(listen_fd, SOMAXCONN) == -1) {
         throw std::runtime_error("Failed to listen on socket");
     }
+}
+
+void RelayLoop::handle_new_connection()
+{
+    sockaddr_in client_addr{};
+    socklen_t   client_addr_len = sizeof(client_addr);
+
+    int client_fd = accept(listen_fd, reinterpret_cast<sockaddr *>(&client_addr), &client_addr_len);
+    if (client_fd == -1) {
+        if (errno == EINTR || errno == ECONNABORTED) {
+            return;
+        } else {
+            throw std::runtime_error("Failed to accept connection");
+        }
+    }
+
+    int backend_fd = backend_pool.get_next_backend_fd();
+
+    if (backend_fd == -1) {
+        std::cerr << "Failed to connect to backend server. Closing client connection." << std::endl;
+        close(client_fd);
+        return;
+    }
+
+    u64 session_index = next_session_index++;
+
+    sessions.try_emplace(session_index, client_fd, backend_fd);
+    fd_to_sessions_index_map[client_fd]  = session_index;
+    fd_to_sessions_index_map[backend_fd] = session_index;
+
+    poller.add(client_fd, EPOLLIN);
+    poller.add(backend_fd, EPOLLIN);
 }

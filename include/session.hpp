@@ -5,7 +5,6 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <cerrno>
-#include <thread>
 
 #include "types.hpp"
 #include "params.hpp"
@@ -31,69 +30,50 @@ public:
         }
     };
 
-    bool run()
+    enum class Status { Open, SourceEof, Finished };
+
+    Status on_readable(int src_fd)
     {
-        if (client_fd == -1 || backend_fd == -1) {
-            return false;
+        const bool from_client = (src_fd == client_fd);
+        const int  dest_fd     = from_client ? backend_fd : client_fd;
+
+        u8            buffer[MAX_BUFFER_SIZE];
+        const ssize_t bytes_read = recv(src_fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+
+        if (bytes_read < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                return Status::Open; // No data available, try again later
+            }
+
+            return Status::Finished; // Error occurred
+        } else if (bytes_read == 0) {
+            if ((from_client && client_eof) || (!from_client && backend_eof)) {
+                return Status::Finished;
+            }
+
+            if (from_client) {
+                client_eof = true;
+            } else {
+                backend_eof = true;
+            }
+
+            shutdown(dest_fd, SHUT_WR); // Signal that no more data will be sent
+            return client_eof && backend_eof ? Status::Finished : Status::SourceEof;
         }
 
-        auto stop_both = [&] {
-            shutdown(client_fd, SHUT_RDWR);
-            shutdown(backend_fd, SHUT_RDWR);
-        };
-
-        bool upstream_ok   = false;
-        bool downstream_ok = false;
-
-        std::jthread upstream_thread([&] {
-            upstream_ok = forward_to(client_fd, backend_fd);
-            if (!upstream_ok) {
-                stop_both();
-            }
-        });
-
-        std::jthread downstream_thread([&] {
-            downstream_ok = forward_to(backend_fd, client_fd);
-            if (!downstream_ok) {
-                stop_both();
-            }
-        });
-
-        upstream_thread.join();
-        downstream_thread.join();
-
-        return upstream_ok && downstream_ok;
+        return send_all(dest_fd, buffer, static_cast<u32>(bytes_read)) ? Status::Open
+                                                                       : Status::Finished;
     }
+
+    int get_client_fd() const { return client_fd; }
+    int get_backend_fd() const { return backend_fd; }
 
 private:
     int client_fd;
     int backend_fd{-1};
 
-    bool forward_to(int src_fd, int dest_fd)
-    {
-        u8 buffer[MAX_BUFFER_SIZE];
-
-        while (true) {
-            ssize_t bytes_read = recv(src_fd, buffer, sizeof(buffer), 0);
-
-            if (bytes_read < 0) {
-                if (errno == EINTR) {
-                    continue; // Interrupted, try again
-                }
-
-                return false;
-            } else if (bytes_read == 0) {
-                shutdown(dest_fd, SHUT_WR); // Signal that no more data will be sent
-                break;                      // Connection closed
-            }
-
-            if (!send_all(dest_fd, buffer, static_cast<u32>(bytes_read))) {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    bool client_eof{false};
+    bool backend_eof{false};
 
     bool send_all(int dest_fd, const u8 *data, u32 size)
     {

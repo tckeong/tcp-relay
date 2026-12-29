@@ -6,9 +6,10 @@
 #include <stdexcept>
 #include <unistd.h>
 #include <unordered_map>
-#include "backend_pool.hpp"
 
+#include "backend_pool.hpp"
 #include "session.hpp"
+#include "poller.hpp"
 
 class RelayLoop
 {
@@ -41,12 +42,17 @@ public:
     void start();
 
 private:
-    sockaddr_in                      listen_addr{};
-    int                              listen_fd{-1};
-    BackendPool                      backend_pool{BackendPolicy::RoundRobin};
-    std::unordered_map<int, Session> sessions;
+    sockaddr_in listen_addr{};
+    int         listen_fd{-1};
+    BackendPool backend_pool{BackendPolicy::RoundRobin};
+    Poller      poller{};
+
+    u64                              next_session_index{0};
+    std::unordered_map<int, u64>     fd_to_sessions_index_map{};
+    std::unordered_map<u64, Session> sessions{};
 
     void start_listening();
+    void handle_new_connection();
 };
 
 #endif // RELAY_LOOP_HPP
