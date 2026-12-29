@@ -29,28 +29,26 @@ void RelayLoop::start()
                     continue;
                 }
 
-                Session &session = sessions.at(session_index);
+                Session  &session    = sessions.at(session_index);
+                const int client_fd  = session.get_client_fd();
+                const int backend_fd = session.get_backend_fd();
 
-                switch (session.on_readable(fd)) {
-                    case Session::Status::Open:
-                        break;
+                if (session.on_ready(fd)) {
+                    poller.modify(client_fd, session.interest(client_fd));
+                    poller.modify(backend_fd, session.interest(backend_fd));
+                } else {
+                    const int client_fd  = session.get_client_fd();
+                    const int backend_fd = session.get_backend_fd();
 
-                    case Session::Status::SourceEof:
-                        poller.modify(fd, 0);
-                        break;
+                    poller.remove(client_fd);
+                    poller.remove(backend_fd);
+                    backend_pool.disconnect_from_backend(backend_fd);
 
-                    case Session::Status::Finished:
-                        const int client_fd  = session.get_client_fd();
-                        const int backend_fd = session.get_backend_fd();
+                    fd_to_sessions_index_map.erase(client_fd);
+                    fd_to_sessions_index_map.erase(backend_fd);
+                    sessions.erase(session_index);
 
-                        poller.remove(client_fd);
-                        poller.remove(backend_fd);
-                        backend_pool.disconnect_from_backend(backend_fd);
-
-                        fd_to_sessions_index_map.erase(client_fd);
-                        fd_to_sessions_index_map.erase(backend_fd);
-                        sessions.erase(session_index);
-                        break;
+                    poller.modify(listen_fd, EPOLLIN);
                 }
             }
         }
@@ -63,7 +61,7 @@ void RelayLoop::start_listening()
         return;
     }
 
-    listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listen_fd == -1) {
         throw std::runtime_error("Failed to create socket");
     }
@@ -89,7 +87,7 @@ void RelayLoop::handle_new_connection()
 
     int client_fd = accept(listen_fd, reinterpret_cast<sockaddr *>(&client_addr), &client_addr_len);
     if (client_fd == -1) {
-        if (errno == EINTR || errno == ECONNABORTED) {
+        if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) {
             return;
         } else {
             throw std::runtime_error("Failed to accept connection");
@@ -110,6 +108,12 @@ void RelayLoop::handle_new_connection()
     fd_to_sessions_index_map[client_fd]  = session_index;
     fd_to_sessions_index_map[backend_fd] = session_index;
 
-    poller.add(client_fd, EPOLLIN);
-    poller.add(backend_fd, EPOLLIN);
+    poller.add(client_fd, sessions.at(session_index).interest(client_fd));
+    poller.add(backend_fd, sessions.at(session_index).interest(backend_fd));
+
+    if (sessions.size() >= MAX_SESSIONS) {
+        std::cerr << "Maximum number of sessions reached. New connections will be rejected."
+                  << std::endl;
+        poller.modify(listen_fd, 0);
+    }
 }

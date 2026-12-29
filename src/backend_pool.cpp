@@ -1,6 +1,7 @@
 #include "backend_pool.hpp"
 
 #include <algorithm>
+#include <cerrno>
 
 int BackendPool::get_next_backend_fd()
 {
@@ -27,7 +28,7 @@ int BackendPool::create_backend_connection(const u32 index)
 
     const auto &[ip, port] = backend_addresses[index];
 
-    int backend_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int backend_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (backend_fd == -1) {
         return -1;
     }
@@ -42,7 +43,8 @@ int BackendPool::create_backend_connection(const u32 index)
     }
 
     if (connect(backend_fd, reinterpret_cast<sockaddr *>(&backend_addr), sizeof(backend_addr)) ==
-        -1) {
+            -1 &&
+        errno != EINPROGRESS) {
         close(backend_fd);
         return -1;
     }

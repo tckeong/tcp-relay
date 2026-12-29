@@ -5,16 +5,36 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <sys/epoll.h>
 
 #include "types.hpp"
 #include "params.hpp"
+
+struct Stream {
+    int  src_fd;
+    int  dest_fd;
+    u8   buffer[MAX_BUFFER_SIZE];
+    u32  begin{0};
+    u32  end{0};
+    bool eof{false};
+    bool done{false}; // shutdown(dest_fd, SHUT_WR) has been called
+
+    bool pending() const { return begin < end; }
+    bool can_read() const { return !eof && !pending(); }
+
+    Stream(int src_fd_, int dest_fd_)
+        : src_fd(src_fd_),
+          dest_fd(dest_fd_) {};
+};
 
 class Session
 {
 public:
     Session(int client_fd_, int backend_fd_)
         : client_fd(client_fd_),
-          backend_fd(backend_fd_) {};
+          backend_fd(backend_fd_),
+          client_stream(client_fd_, backend_fd_),
+          backend_stream(backend_fd_, client_fd_) {};
 
     Session(const Session &)            = delete;
     Session &operator=(const Session &) = delete;
@@ -30,67 +50,120 @@ public:
         }
     };
 
-    enum class Status { Open, SourceEof, Finished };
-
-    Status on_readable(int src_fd)
+    bool on_ready(int fd)
     {
-        const bool from_client = (src_fd == client_fd);
-        const int  dest_fd     = from_client ? backend_fd : client_fd;
+        const bool is_client       = (fd == client_fd);
+        Stream    &incoming_stream = is_client ? client_stream : backend_stream;
+        Stream    &outgoing_stream = is_client ? backend_stream : client_stream;
 
-        u8            buffer[MAX_BUFFER_SIZE];
-        const ssize_t bytes_read = recv(src_fd, buffer, sizeof(buffer), MSG_DONTWAIT);
-
-        if (bytes_read < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                return Status::Open; // No data available, try again later
+        if (connecting) {
+            if (is_client) {
+                return true;
             }
 
-            return Status::Finished; // Error occurred
-        } else if (bytes_read == 0) {
-            if ((from_client && client_eof) || (!from_client && backend_eof)) {
-                return Status::Finished;
+            if (!finish_connect()) {
+                return false;
             }
-
-            if (from_client) {
-                client_eof = true;
-            } else {
-                backend_eof = true;
-            }
-
-            shutdown(dest_fd, SHUT_WR); // Signal that no more data will be sent
-            return client_eof && backend_eof ? Status::Finished : Status::SourceEof;
         }
 
-        return send_all(dest_fd, buffer, static_cast<u32>(bytes_read)) ? Status::Open
-                                                                       : Status::Finished;
+        if (outgoing_stream.pending() && !flush(outgoing_stream)) {
+            return false;
+        }
+
+        if (incoming_stream.can_read() && !fill(incoming_stream)) {
+            return false;
+        }
+
+        return !incoming_stream.done || !outgoing_stream.done;
+    }
+
+    u32 interest(int fd) const
+    {
+        const bool    is_client       = (fd == client_fd);
+        const Stream &incoming_stream = is_client ? client_stream : backend_stream;
+        const Stream &outgoing_stream = is_client ? backend_stream : client_stream;
+
+        if (connecting) {
+            return is_client ? 0 : u32{EPOLLOUT};
+        }
+
+        u32 events = 0;
+
+        if (incoming_stream.can_read()) {
+            events |= EPOLLIN;
+        }
+
+        if (outgoing_stream.pending()) {
+            events |= EPOLLOUT;
+        }
+
+        return events;
     }
 
     int get_client_fd() const { return client_fd; }
     int get_backend_fd() const { return backend_fd; }
 
 private:
-    int client_fd;
-    int backend_fd{-1};
+    int  client_fd;
+    int  backend_fd{-1};
+    bool connecting{true};
 
-    bool client_eof{false};
-    bool backend_eof{false};
+    Stream client_stream;
+    Stream backend_stream;
 
-    bool send_all(int dest_fd, const u8 *data, u32 size)
+    bool finish_connect()
     {
-        u32 total_sent = 0;
+        int       error     = 0;
+        socklen_t error_len = sizeof(error);
 
-        while (total_sent < size) {
-            ssize_t bytes_sent = send(dest_fd, data + total_sent, size - total_sent, MSG_NOSIGNAL);
+        if (getsockopt(backend_fd, SOL_SOCKET, SO_ERROR, &error, &error_len) == -1 || error != 0) {
+            return false;
+        }
+
+        connecting = false;
+        return true;
+    }
+
+    bool fill(Stream &stream)
+    {
+        const ssize_t bytes_read =
+            recv(stream.src_fd, stream.buffer, MAX_BUFFER_SIZE, MSG_DONTWAIT);
+
+        if (bytes_read < 0) {
+            return errno == EINTR || errno == EAGAIN ||
+                   errno == EWOULDBLOCK; // No data available, try again later
+        }
+
+        stream.begin = 0;
+        stream.end   = static_cast<u32>(bytes_read);
+        stream.eof   = (bytes_read == 0);
+
+        return flush(stream); // Attempt to flush the data immediately after reading
+    }
+
+    bool flush(Stream &stream)
+    {
+        while (stream.pending()) {
+            ssize_t bytes_sent = send(stream.dest_fd, stream.buffer + stream.begin,
+                                      stream.end - stream.begin, MSG_DONTWAIT | MSG_NOSIGNAL);
 
             if (bytes_sent < 0) {
-                if (errno == EINTR) {
-                    continue; // Interrupted, try again
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return true; // No data sent, try again later
                 }
 
-                return false;
+                return false; // Error occurred
             }
 
-            total_sent += static_cast<u32>(bytes_sent);
+            stream.begin += static_cast<u32>(bytes_sent);
+        }
+
+        stream.begin = 0;
+        stream.end   = 0;
+
+        if (stream.eof && !stream.done) {
+            shutdown(stream.dest_fd, SHUT_WR);
+            stream.done = true;
         }
 
         return true;
