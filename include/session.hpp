@@ -3,6 +3,9 @@
 
 #include <unistd.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <thread>
 
 #include "types.hpp"
 #include "params.hpp"
@@ -34,15 +37,32 @@ public:
             return false;
         }
 
-        if (!forward_to(client_fd, backend_fd)) {
-            return false;
-        }
+        auto stop_both = [&] {
+            shutdown(client_fd, SHUT_RDWR);
+            shutdown(backend_fd, SHUT_RDWR);
+        };
 
-        if (!forward_to(backend_fd, client_fd)) {
-            return false;
-        }
+        bool upstream_ok   = false;
+        bool downstream_ok = false;
 
-        return true;
+        std::jthread upstream_thread([&] {
+            upstream_ok = forward_to(client_fd, backend_fd);
+            if (!upstream_ok) {
+                stop_both();
+            }
+        });
+
+        std::jthread downstream_thread([&] {
+            downstream_ok = forward_to(backend_fd, client_fd);
+            if (!downstream_ok) {
+                stop_both();
+            }
+        });
+
+        upstream_thread.join();
+        downstream_thread.join();
+
+        return upstream_ok && downstream_ok;
     }
 
 private:
@@ -57,6 +77,10 @@ private:
             ssize_t bytes_read = recv(src_fd, buffer, sizeof(buffer), 0);
 
             if (bytes_read < 0) {
+                if (errno == EINTR) {
+                    continue; // Interrupted, try again
+                }
+
                 return false;
             } else if (bytes_read == 0) {
                 shutdown(dest_fd, SHUT_WR); // Signal that no more data will be sent
@@ -76,9 +100,13 @@ private:
         u32 total_sent = 0;
 
         while (total_sent < size) {
-            ssize_t bytes_sent = send(dest_fd, data + total_sent, size - total_sent, 0);
+            ssize_t bytes_sent = send(dest_fd, data + total_sent, size - total_sent, MSG_NOSIGNAL);
 
             if (bytes_sent < 0) {
+                if (errno == EINTR) {
+                    continue; // Interrupted, try again
+                }
+
                 return false;
             }
 

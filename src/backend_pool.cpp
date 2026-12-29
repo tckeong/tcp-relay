@@ -47,5 +47,6 @@ int BackendPool::create_backend_connection(const u32 index)
         return -1;
     }
 
+    backend_fd_map[backend_fd] = index;
     return backend_fd;
 }

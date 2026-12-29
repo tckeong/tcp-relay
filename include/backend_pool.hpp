@@ -59,6 +59,8 @@ public:
         if (backend_connections[index] > 0) {
             backend_connections[index]--;
         }
+
+        backend_fd_map.erase(backend_fd);
     }
 
 private:

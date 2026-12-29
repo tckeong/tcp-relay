@@ -15,6 +15,8 @@ find_package(Threads REQUIRED)
 
 add_executable(tcp-relay
     src/main.cpp
+    src/relay_loop.cpp
+    src/backend_pool.cpp
 )
 target_include_directories(tcp-relay PRIVATE include)
 target_compile_options(tcp-relay PRIVATE -Wall -Wextra -Wpedantic)
